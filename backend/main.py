@@ -482,15 +482,19 @@ _CSV_MAP: dict[str, Path] = {
     "deribit/btc/tomorrow": _BACKEND_ROOT / "deribit_orderbook_data" / "output" / "BTC" / f"order_book_tomorrow_depth{app_config.DERIBIT_DEPTH}.csv",
     "deribit/eth/today":    _BACKEND_ROOT / "deribit_orderbook_data" / "output" / "ETH" / f"order_book_today_depth{app_config.DERIBIT_DEPTH}.csv",
     "deribit/eth/tomorrow": _BACKEND_ROOT / "deribit_orderbook_data" / "output" / "ETH" / f"order_book_tomorrow_depth{app_config.DERIBIT_DEPTH}.csv",
+    "deribit/sol/today":    _BACKEND_ROOT / "deribit_orderbook_data" / "output" / "SOL" / f"order_book_today_depth{app_config.DERIBIT_DEPTH}.csv",
+    "deribit/sol/tomorrow": _BACKEND_ROOT / "deribit_orderbook_data" / "output" / "SOL" / f"order_book_tomorrow_depth{app_config.DERIBIT_DEPTH}.csv",
+
     # Polymarket
     "polymarket/btc":       _BACKEND_ROOT / "polymarket_markets_export" / "output" / "BTC" / "polymarket_markets_today_utc.csv",
-    "polymarket/eth":       _BACKEND_ROOT / "polymarket_markets_export" / "output" / "ETH" / "polymarket_markets_today_utc.csv",
+    "polymarket/eth":       _BACKEND_ROOT / "polymarket_markets_export" / "output" / "ETH" / "polymarket_markets_today_utc.csv"
 }
 
 # Scripts that regenerate each data source
 _DERIBIT_SCRIPTS: dict[str, Path] = {
     "btc": _BACKEND_ROOT / "deribit_orderbook_data" / "btc.py",
     "eth": _BACKEND_ROOT / "deribit_orderbook_data" / "eth.py",
+    "sol": _BACKEND_ROOT / "deribit_orderbook_data" / "sol.py"
 }
 _POLYMARKET_SCRIPT = _BACKEND_ROOT / "polymarket_markets_export" / "export_markets.py"
 
@@ -580,6 +584,8 @@ def _pm_extract_price_from_question(question: str) -> float | None:
 
 def _pm_detect_currency(question: str, slug: str) -> str | None:
     text = f"{question or ''} {slug or ''}".lower()
+    if "solana" in text:
+        return "SOL"
     if "bitcoin" in text or "btc" in text:
         return "BTC"
     if "ethereum" in text or "eth" in text:
@@ -865,6 +871,18 @@ async def get_bitcoin_price_today_market():
 @app.get("/polymarket/market/ethereum-price-on-today")
 async def get_ethereum_price_today_market():
     alias = "ethereum-price-on-today"
+    resolved_slug = _pm_today_slug_from_alias(alias)
+    try:
+        return await _pm_slug_rows_response(resolved_slug)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.exception("Error in /polymarket/market/%s", alias)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/polymarket/market/solana-price-on-today")
+async def get_solana_price_today_market():
+    alias = "solana-price-on-today"
     resolved_slug = _pm_today_slug_from_alias(alias)
     try:
         return await _pm_slug_rows_response(resolved_slug)
