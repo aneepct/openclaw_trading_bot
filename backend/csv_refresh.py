@@ -12,6 +12,11 @@ import config
 from csv_signals import refresh_latest_signals
 from email_sender import collect_csv_paths, send_csv_report
 
+# Shared by this loop and the /download/csv/deribit endpoint so only one
+# Deribit export runs at a time (parallel exports trigger 429 rate limits).
+DERIBIT_EXPORT_LOCK = asyncio.Lock()
+
+
 @dataclass
 class CsvRefreshConfig:
     interval_seconds: int
@@ -48,33 +53,35 @@ async def export_all_csvs(*, cfg: CsvRefreshConfig) -> None:
     poly_script = backend_root / "polymarket_markets_export" / "export_markets.py"
 
     # Deribit (today-only)
-    rc = await _run_cmd(
-        [
-            py,
-            str(btc_script),
-            "--depth",
-            str(cfg.deribit_depth),
-            "--max-instruments-per-day",
-            "40",
-        ],
-        cwd=backend_root,
-    )
+    async with DERIBIT_EXPORT_LOCK:
+        rc = await _run_cmd(
+            [
+                py,
+                str(btc_script),
+                "--depth",
+                str(cfg.deribit_depth),
+                "--max-instruments-per-day",
+                "40",
+            ],
+            cwd=backend_root,
+        )
     if rc != 0:
         print(f"[csv_refresh] BTC deribit export failed (rc={rc})")
         return
     # Note: we rely on the scripts to print useful errors. If one fails,
     # signals will not update, so keep this loop resilient.
-    rc = await _run_cmd(
-        [
-            py,
-            str(eth_script),
-            "--depth",
-            str(cfg.deribit_depth),
-            "--max-instruments-per-day",
-            "40",
-        ],
-        cwd=backend_root,
-    )
+    async with DERIBIT_EXPORT_LOCK:
+        rc = await _run_cmd(
+            [
+                py,
+                str(eth_script),
+                "--depth",
+                str(cfg.deribit_depth),
+                "--max-instruments-per-day",
+                "40",
+            ],
+            cwd=backend_root,
+        )
     if rc != 0:
         print(f"[csv_refresh] ETH deribit export failed (rc={rc})")
         return

@@ -91,12 +91,15 @@ def write_json(path: Path, payload: Any) -> None:
 
 def write_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> None:
     ensure_dir(path.parent)
-    with path.open("w", newline="", encoding="utf-8") as f:
+    # Write to a temp file and swap it in, so the API never serves a half-written CSV.
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for r in rows:
             # DictWriter will stringify numbers automatically, but leave None blank.
             writer.writerow({k: ("" if v is None else v) for k, v in r.items()})
+    tmp.replace(path)
 
 
 def build_arg_parser(title: str) -> argparse.ArgumentParser:

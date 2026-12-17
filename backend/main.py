@@ -43,7 +43,7 @@ from engine.auto_trader import auto_trader_loop
 from csv_signals import get_latest_signals as get_csv_pipeline_signals
 import config as app_config
 from config import SPEC_CLIENT, SPEC_VERSION, PROJECT_SLUG, PROJECT_DISPLAY_NAME
-from csv_refresh import csv_refresh_loop, email_scheduler_loop, export_all_csvs, make_default_cfg
+from csv_refresh import DERIBIT_EXPORT_LOCK, csv_refresh_loop, email_scheduler_loop, export_all_csvs, make_default_cfg
 from email_sender import collect_csv_paths, send_csv_report
 from clients.deribit import get_positions as _deribit_get_positions, get_all_positions as _deribit_get_all_positions, get_account_summary as _deribit_get_account_summary, get_index_price as _deribit_get_index_price
 import deribit_balance_store
@@ -467,8 +467,8 @@ async def download_csvs():
 # ---------------------------------------------------------------------------
 
 DERIBIT_CSV_TTL_S: int = 60  # seconds before we allow a fresh Deribit export
-# Maps asset_key ("btc" / "eth") → epoch-seconds of last successful export
-_deribit_last_export: dict[str, float] = {}
+# Background refresh per asset_key ("btc" / "eth"); at most one in flight each.
+_deribit_refresh_tasks: dict[str, asyncio.Task] = {}
 
 POLYMARKET_CSV_TTL_S: int = 60  # seconds before we allow a fresh Polymarket export
 # Single key — one script exports both BTC and ETH together
@@ -494,14 +494,19 @@ _DERIBIT_SCRIPTS: dict[str, Path] = {
 }
 _POLYMARKET_SCRIPT = _BACKEND_ROOT / "polymarket_markets_export" / "export_markets.py"
 
-# Serialise all Deribit export calls so BTC and ETH never hit the API simultaneously.
-_deribit_export_lock = asyncio.Lock()
+def _csv_age_s(path: Path) -> float:
+    """Seconds since the CSV was last written (by any exporter); inf if missing."""
+    try:
+        return time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return float("inf")
 
 
-async def _run_export(script: Path) -> None:
+async def _run_export(script: Path, *, skip_if_fresh: Path | None = None) -> None:
     """Run an export script in a thread so the event loop stays free.
-    Acquires a process-wide lock so concurrent HTTP requests cannot trigger
-    two Deribit scripts at the same time (which causes 429 errors)."""
+    Holds the lock shared with csv_refresh_loop so two Deribit scripts never
+    run at the same time (which causes 429 errors). With skip_if_fresh, the
+    export is skipped if that CSV was refreshed while waiting for the lock."""
     def _sync() -> None:
         result = subprocess.run(
             [sys.executable, str(script), "--depth", str(app_config.DERIBIT_DEPTH), "--max-instruments-per-day", "40"],
@@ -514,8 +519,26 @@ async def _run_export(script: Path) -> None:
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or f"Script exited with code {result.returncode}")
 
-    async with _deribit_export_lock:
+    async with DERIBIT_EXPORT_LOCK:
+        if skip_if_fresh is not None and _csv_age_s(skip_if_fresh) < DERIBIT_CSV_TTL_S:
+            return
         await asyncio.to_thread(_sync)
+
+
+async def _refresh_deribit_csv(asset_key: str, script: Path, path: Path) -> None:
+    try:
+        await _run_export(script, skip_if_fresh=path)
+    except Exception:
+        logger.exception("[csv_endpoint] Background Deribit %s export failed", asset_key)
+
+
+def _schedule_deribit_refresh(asset_key: str, script: Path, path: Path) -> bool:
+    """Start a background export unless one is already running for this asset."""
+    task = _deribit_refresh_tasks.get(asset_key)
+    if task is not None and not task.done():
+        return False
+    _deribit_refresh_tasks[asset_key] = asyncio.create_task(_refresh_deribit_csv(asset_key, script, path))
+    return True
 
 
 async def _run_polymarket_export() -> None:
@@ -711,7 +734,11 @@ def _serve_csv(path: Path, filename: str) -> StreamingResponse:
 @app.get("/download/csv/deribit/{asset}/{day}")
 async def download_deribit_csv(asset: str, day: str):
     """
-    Fetch the latest Deribit order-book data, then return the CSV.
+    Return the latest Deribit order-book CSV.
+
+    A stale CSV is served immediately while a background export refreshes it,
+    so callers never wait on a slow (rate-limited) Deribit export. The request
+    only blocks when no CSV has been generated yet.
 
     asset : btc | eth
     day   : today | tomorrow
@@ -727,26 +754,21 @@ async def download_deribit_csv(asset: str, day: str):
     if script is None:
         raise HTTPException(status_code=400, detail=f"Unknown asset: {asset}. Use btc or eth.")
 
-    now = time.time()
-    last = _deribit_last_export.get(asset_key, 0.0)
-    age = now - last
-    if age >= DERIBIT_CSV_TTL_S or not path.exists():
-        logger.info(
-            "[csv_endpoint] Deribit %s export triggered (age=%.0fs, ttl=%ds)",
-            asset_key, age, DERIBIT_CSV_TTL_S,
-        )
+    age = _csv_age_s(path)
+    if not path.exists():
+        logger.info("[csv_endpoint] Deribit %s CSV missing — exporting before responding", asset_key)
         try:
-            await _run_export(script)
-            _deribit_last_export[asset_key] = time.time()
+            await _run_export(script, skip_if_fresh=path)
         except Exception as e:
             logger.exception("Deribit export failed for %s", asset_key)
-            # If a stale CSV exists, serve it rather than returning a 502
-            if path.exists():
-                logger.warning(
-                    "[csv_endpoint] Serving stale %s CSV (export failed: %s)", asset_key, e
-                )
-            else:
-                raise HTTPException(status_code=502, detail=f"Deribit export failed: {e}")
+            raise HTTPException(status_code=502, detail=f"Deribit export failed: {e}")
+    elif age >= DERIBIT_CSV_TTL_S:
+        started = _schedule_deribit_refresh(asset_key, script, path)
+        logger.info(
+            "[csv_endpoint] Deribit %s CSV stale (age=%.0fs, ttl=%ds) — serving cached, %s",
+            asset_key, age, DERIBIT_CSV_TTL_S,
+            "background refresh started" if started else "refresh already running",
+        )
     else:
         logger.info(
             "[csv_endpoint] Deribit %s CSV cache hit (age=%.0fs < ttl=%ds) — skipping export",
