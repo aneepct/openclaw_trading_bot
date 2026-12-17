@@ -743,8 +743,9 @@ async def download_deribit_csv(asset: str, day: str):
     Return the latest Deribit order-book CSV.
 
     A stale CSV is served immediately while a background export refreshes it,
-    so callers never wait on a slow (rate-limited) Deribit export. The request
-    only blocks when no CSV has been generated yet.
+    so callers never wait on a slow (rate-limited) Deribit export. If no CSV
+    exists yet (e.g. right after a fresh deploy), an export is started and the
+    request gets a fast 503 with Retry-After instead of hanging.
 
     asset : btc | eth
     day   : today | tomorrow
@@ -762,12 +763,16 @@ async def download_deribit_csv(asset: str, day: str):
 
     age = _csv_age_s(path)
     if not path.exists():
-        logger.info("[csv_endpoint] Deribit %s CSV missing — exporting before responding", asset_key)
-        try:
-            await _run_export(script, skip_if_fresh=path)
-        except Exception as e:
-            logger.exception("Deribit export failed for %s", asset_key)
-            raise HTTPException(status_code=502, detail=f"Deribit export failed: {e}")
+        started = _schedule_deribit_refresh(asset_key, script, path)
+        logger.info(
+            "[csv_endpoint] Deribit %s CSV not generated yet — 503, %s",
+            asset_key, "export started" if started else "export already running",
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=f"Deribit {asset_key} CSV is being generated; retry shortly.",
+            headers={"Retry-After": "30"},
+        )
     elif age >= DERIBIT_CSV_TTL_S:
         started = _schedule_deribit_refresh(asset_key, script, path)
         logger.info(
