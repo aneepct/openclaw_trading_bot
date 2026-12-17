@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,7 +15,9 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-_DB_PATH = Path(__file__).parent / "openclaw_deribit_balances.db"
+# Override with DERIBIT_BALANCE_DB_PATH to keep the DB on a mounted volume
+# (docker-compose does this) so it survives container rebuilds.
+_DB_PATH = Path(os.getenv("DERIBIT_BALANCE_DB_PATH") or Path(__file__).parent / "openclaw_deribit_balances.db")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS deribit_account_balances (
@@ -51,6 +54,7 @@ CREATE TABLE IF NOT EXISTS deribit_balance_performance (
 
 
 def init_balance_db() -> None:
+    _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(_DB_PATH) as conn:
         conn.execute(_DDL)
         conn.execute(_PERF_DDL)
